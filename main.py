@@ -17,7 +17,7 @@ from pytesseract import Output
 
 app = FastAPI()
 
-VERSION = "2.7.3-transex-facturas-rutfix"
+VERSION = "2.7.4-transex-facturas-car-incomp"
 
 FORMATOS_IMAGEN = {"image/jpeg", "image/jpg", "image/png"}
 FORMATO_PDF = "application/pdf"
@@ -1429,11 +1429,26 @@ def extraer_detalle_factura(texto):
 
     Estas líneas sirven para registrar lo facturado y validar internamente la factura.
     NO se utilizan para vincular una línea con una guía de despacho.
+
+    Corrección 2.7.4:
+    - El código de producto ya no se limita a números.
+    - Se aceptan códigos alfanuméricos con guion, por ejemplo CAR-INCOMP.
+    - Se mantiene el orden real de las líneas económicas.
     """
     texto = str(texto or "")
+
+    # iConstruye separa visualmente la cantidad como:
+    #   3,0000
+    #   00
+    #   CAR-INCOMP CAR-INCOMP
+    #   CAR-INCOMP
+    #   $ 18.390,00 $ 55.170
+    #
+    # Antes el código estaba restringido a \d{3,12}, por lo que CAR-INCOMP
+    # nunca podía entrar al detalle.
     patron_producto = re.compile(
         r"(?P<cantidad>\d{1,3}[,.]\d{4})\s*(?:00\s*)?"
-        r"(?P<codigo>\d{3,12})\s+"
+        r"(?P<codigo>[A-Z0-9][A-Z0-9\-]{2,30})\s+"
         r"(?P<descripcion1>[^\r\n]+)\s*[\r\n]+"
         r"(?P<descripcion2>[^\r\n]+)\s*[\r\n]+"
         r"\$\s*(?P<precio>[\d\.]+),\d{2}\s+"
@@ -1443,15 +1458,21 @@ def extraer_detalle_factura(texto):
 
     detalle = []
     numero_linea = 1
+
     for coincidencia in patron_producto.finditer(texto):
+        codigo = limpiar_texto(coincidencia.group("codigo")).upper()
         descripcion1 = limpiar_texto(coincidencia.group("descripcion1"))
         descripcion2 = limpiar_texto(coincidencia.group("descripcion2"))
-        descripcion = descripcion1 or descripcion2
+
+        # En CAR-INCOMP el PDF repite el propio código como descripción.
+        # Conservamos exactamente la descripción documental, sin convertirla
+        # ni usarla para el vínculo con una guía.
+        descripcion = descripcion1 or descripcion2 or codigo
 
         detalle.append(
             {
                 "nro_linea": numero_linea,
-                "codigo": coincidencia.group("codigo"),
+                "codigo": codigo,
                 "descripcion": descripcion,
                 "unidad": None,
                 "cantidad": convertir_decimal_factura(
@@ -1469,6 +1490,7 @@ def extraer_detalle_factura(texto):
                 "texto_original": limpiar_texto(coincidencia.group(0)),
             }
         )
+
         numero_linea += 1
 
     # Línea informativa que suele acompañar la factura de Transex.
@@ -1477,12 +1499,15 @@ def extraer_detalle_factura(texto):
         quitar_acentos_factura(texto),
         re.IGNORECASE,
     )
+
     if informativa:
         detalle.append(
             {
                 "nro_linea": numero_linea,
                 "codigo": None,
-                "descripcion": "GUIAS SEGUN GUIAS: " + limpiar_texto(informativa.group(1)),
+                "descripcion": "GUIAS SEGUN GUIAS: " + limpiar_texto(
+                    informativa.group(1)
+                ),
                 "unidad": None,
                 "cantidad": None,
                 "precio_unitario": None,
