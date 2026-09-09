@@ -17,7 +17,7 @@ from pytesseract import Output
 
 app = FastAPI()
 
-VERSION = "2.7.4-transex-facturas-car-incomp"
+VERSION = "2.7.5-transex-generic-products"
 
 FORMATOS_IMAGEN = {"image/jpeg", "image/jpg", "image/png"}
 FORMATO_PDF = "application/pdf"
@@ -602,25 +602,310 @@ def cantidad_es_multiplo_medio(cantidad):
 
 
 def interpretar_productos_transex(texto_completo, tabla_texto, neto_documento=None):
-    candidatos = []
-    candidatos.extend(buscar_productos_en_texto(texto_completo, "TEXTO_OCR"))
-    candidatos.extend(buscar_productos_en_texto(tabla_texto, "TABLA_OCR"))
+    """
+    Parser de detalle de guías Transex.
+
+    Desde v2.7.5 se prioriza un parser SECUENCIAL:
+    1) identifica los productos en el orden visual/documental;
+    2) identifica las ternas CANTIDAD + PRECIO + TOTAL en el mismo orden;
+    3) asigna cada terna al producto correspondiente.
+
+    Esto resuelve fotografías donde Tesseract desplaza horizontalmente los
+    importes y deja, por ejemplo, los importes del HORMIGON en la misma línea
+    OCR donde aparece CAR-INCOMP.
+
+    Si el parser secuencial no obtiene una estructura completa, se conserva el
+    parser histórico por bloques como fallback.
+    """
+    candidatos_secuenciales = []
+    candidatos_secuenciales.extend(
+        buscar_productos_secuenciales_transex(texto_completo, "TEXTO_OCR")
+    )
+    candidatos_secuenciales.extend(
+        buscar_productos_secuenciales_transex(tabla_texto, "TABLA_OCR")
+    )
+
+    if candidatos_secuenciales:
+        candidatos = candidatos_secuenciales
+    else:
+        candidatos = []
+        candidatos.extend(buscar_productos_en_texto(texto_completo, "TEXTO_OCR"))
+        candidatos.extend(buscar_productos_en_texto(tabla_texto, "TABLA_OCR"))
 
     agrupados = {}
-    for candidato in candidatos:
-        agrupados.setdefault(candidato["codigo"], []).append(candidato)
+    orden_codigos = []
 
-    if len(agrupados) == 1 and "4489" in agrupados and neto_documento is not None:
-        for opcion in agrupados["4489"]:
+    for candidato in candidatos:
+        codigo = candidato["codigo"]
+        if codigo not in agrupados:
+            agrupados[codigo] = []
+            orden_codigos.append(codigo)
+        agrupados[codigo].append(candidato)
+
+    # El NETO solo puede usarse como fallback cuando realmente se detectó
+    # un único producto. No se restringe al antiguo código 4489.
+    if len(agrupados) == 1 and neto_documento is not None:
+        unico_codigo = orden_codigos[0]
+        for opcion in agrupados[unico_codigo]:
             opcion["neto_documento"] = neto_documento
 
     resultados = []
-    for codigo, opciones in agrupados.items():
-        resultado = resolver_producto(codigo, opciones)
+
+    for codigo in orden_codigos:
+        resultado = resolver_producto(codigo, agrupados[codigo])
         if resultado:
             resultados.append(resultado)
+
     return resultados
 
+
+
+def buscar_productos_secuenciales_transex(texto, fuente):
+    """
+    Extrae productos e importes por ORDEN.
+
+    Ejemplo OCR problemático:
+        4112 HORMIGON GB30-909
+        CAR-INCOMP CARGA INCOMPLETA   3,00 90.354 271.062
+        3,00 18.398 55.194
+
+    Visualmente/documentalmente existen dos productos:
+        4112       HORMIGON GB30-909  3,00 90.354 271.062
+        CAR-INCOMP CARGA INCOMPLETA   3,00 18.398 55.194
+
+    Tesseract puede desplazar la primera terna de importes hacia la línea
+    siguiente. Por eso aquí NO asociamos los importes según la línea OCR,
+    sino por el orden de productos y el orden de ternas.
+    """
+    if not texto:
+        return []
+
+    lineas = [
+        re.sub(r"\s+", " ", linea).strip()
+        for linea in str(texto).splitlines()
+        if re.sub(r"\s+", " ", linea).strip()
+    ]
+
+    productos = []
+    inicio_productos = None
+    fin_productos = None
+
+    for indice, linea in enumerate(lineas):
+        linea_upper = linea.upper()
+
+        if inicio_productos is not None and any(
+            marcador in linea_upper
+            for marcador in (
+                "ITEM CANTIDAD",
+                "CANTIDAD UNIDAD",
+                "SOLICITANTE",
+                "SUBTOTAL",
+                "DESCUENTO",
+                "NETO ",
+                "I.V.A",
+                "IVA (",
+            )
+        ):
+            fin_productos = indice
+            break
+
+        producto = extraer_identidad_producto_transex(linea)
+
+        if producto:
+            if inicio_productos is None:
+                inicio_productos = indice
+
+            # Evitar repetir la misma identidad si OCR duplica inmediatamente
+            # una descripción.
+            if not productos or not (
+                productos[-1]["codigo"] == producto["codigo"]
+                and productos[-1]["descripcion"] == producto["descripcion"]
+            ):
+                productos.append(producto)
+
+    if not productos or inicio_productos is None:
+        return []
+
+    if fin_productos is None:
+        fin_productos = min(len(lineas), inicio_productos + 12)
+
+    texto_zona = " ".join(lineas[inicio_productos:fin_productos])
+
+    ternas = extraer_ternas_producto_transex(texto_zona)
+
+    # Solo usamos este parser cuando podemos asignar una terna completa
+    # a cada producto detectado. De lo contrario vuelve el parser histórico.
+    if len(ternas) < len(productos):
+        return []
+
+    # Si aparecen ternas extra por ruido, conservamos las primeras N:
+    # son las que corresponden al orden de las filas de producto.
+    ternas = ternas[:len(productos)]
+
+    resultados = []
+
+    for producto, terna in zip(productos, ternas):
+        resultados.append({
+            "codigo": producto["codigo"],
+            "descripcion": producto["descripcion"],
+            "unidad": "M3",
+            "cantidad_ocr": terna["cantidad"],
+            "montos": [terna["precio"], terna["total"]],
+            "fuente": fuente,
+            "fila_raw": (
+                producto["fila_raw"]
+                + " || "
+                + terna["texto_raw"]
+            ),
+        })
+
+    return resultados
+
+
+def extraer_identidad_producto_transex(linea):
+    """
+    Reconoce tanto códigos históricos (4489) como nuevos códigos numéricos
+    de hormigón (ej. 4112) y CAR-INCOMP.
+    """
+    texto = re.sub(r"\s+", " ", str(linea or "")).strip()
+    texto_upper = texto.upper()
+
+    if not texto_upper:
+        return None
+
+    if "CAR-INCOMP" in texto_upper or (
+        "CARGA" in texto_upper and ("INCOMP" in texto_upper or "INCO" in texto_upper)
+    ):
+        return {
+            "codigo": "CAR-INCOMP",
+            "descripcion": "CARGA INCOMPLETA",
+            "fila_raw": texto,
+        }
+
+    if "HORMIGON" not in texto_upper and "ORMIGON" not in texto_upper:
+        return None
+
+    resultado_codigo = re.search(
+        r"\b(\d{3,6})\b\s+(?:(?:H)?ORMIGON)\b",
+        texto_upper,
+    )
+
+    if resultado_codigo:
+        codigo = resultado_codigo.group(1)
+    else:
+        # Si OCR perdió el código, conservamos compatibilidad con el producto
+        # histórico cuando aparece explícitamente.
+        resultado_4489 = re.search(r"\b4489\b", texto_upper)
+        codigo = resultado_4489.group(0) if resultado_4489 else None
+
+    if not codigo:
+        return None
+
+    descripcion = extraer_descripcion_hormigon_generica(texto_upper)
+
+    return {
+        "codigo": codigo,
+        "descripcion": descripcion,
+        "fila_raw": texto,
+    }
+
+
+def extraer_ternas_producto_transex(texto):
+    """
+    Busca:
+        cantidad (múltiplo 0,50) + precio + total
+
+    Ejemplos:
+        3,00 90.354 271.062
+        6,00 83.783 502.698
+        3,00 18.398 55.194
+    """
+    patron = re.compile(
+        r"(?<!\d)"
+        r"(?P<cantidad>\d{1,3}[,.](?:00|50))"
+        r"(?!\d)"
+        r"[\s|:;\-]*"
+        r"(?P<precio>\d{1,3}(?:\.\d{3})+|\d{4,7})"
+        r"[\s|:;\-]*"
+        r"(?P<total>\d{1,3}(?:\.\d{3})+|\d{4,7})"
+        r"(?!\d)"
+    )
+
+    resultados = []
+
+    for coincidencia in patron.finditer(str(texto or "")):
+        cantidad = convertir_decimal(coincidencia.group("cantidad"))
+        precio = convertir_monto(coincidencia.group("precio"))
+        total = convertir_monto(coincidencia.group("total"))
+
+        if cantidad is None or not cantidad_es_multiplo_medio(cantidad):
+            continue
+
+        if not 0.5 <= cantidad <= 100:
+            continue
+
+        if precio is None or total is None:
+            continue
+
+        if not 10000 <= precio <= 500000:
+            continue
+
+        if total <= 0:
+            continue
+
+        # La terna debe ser matemáticamente coherente.
+        if abs(round(cantidad * precio) - total) > 1:
+            continue
+
+        resultados.append({
+            "cantidad": cantidad,
+            "precio": precio,
+            "total": total,
+            "texto_raw": limpiar_texto(coincidencia.group(0)),
+        })
+
+    return resultados
+
+
+def extraer_descripcion_hormigon_generica(texto):
+    """
+    Descripción genérica para hormigones Transex.
+
+    Ejemplos:
+        HORMIGON GB30-909
+        HORMIGON GR20-90%-40 C/08
+        HORMIGON GR20-90%-40 C/7-8
+
+    Se captura el código técnico inmediatamente posterior a HORMIGON y,
+    cuando existe, el complemento C/... . Esto evita arrastrar ruido OCR
+    de las columnas vecinas.
+    """
+    texto = re.sub(r"\s+", " ", str(texto or "").upper()).strip()
+
+    # Forma principal: HORMIGON + código técnico + C/... opcional.
+    resultado = re.search(
+        r"(?:H?ORMIGON)\s+"
+        r"(?P<base>[A-Z]{1,5}\d{1,3}[A-Z0-9%\-]*)"
+        r"(?:\s+(?P<comp>C/[A-Z0-9\-]+))?",
+        texto,
+    )
+
+    if resultado:
+        descripcion = "HORMIGON " + resultado.group("base")
+        if resultado.group("comp"):
+            descripcion += " " + resultado.group("comp")
+        return limpiar_texto(descripcion)
+
+    # Fallback conservador.
+    resultado = re.search(
+        r"(?:H?ORMIGON)\s+(?P<base>[A-Z0-9%/\-]{3,30})",
+        texto,
+    )
+
+    if resultado:
+        return limpiar_texto("HORMIGON " + resultado.group("base"))
+
+    return "HORMIGON"
 
 def generar_bloques(texto):
     lineas = [re.sub(r"\s+", " ", linea).strip() for linea in texto.splitlines()]
@@ -663,16 +948,21 @@ def generar_bloques(texto):
 
 def detectar_tipo_producto_linea(linea):
     texto = linea.upper()
-    if "CARGA" in texto and ("INCOMP" in texto or "INCO" in texto):
+    if "CAR-INCOMP" in texto or (
+        "CARGA" in texto and ("INCOMP" in texto or "INCO" in texto)
+    ):
         return "CARGA"
+
+    # Cualquier código numérico de producto seguido por HORMIGON.
+    if re.search(r"\b\d{3,6}\b\s+(?:(?:H)?ORMIGON)\b", texto):
+        return "HORMIGON"
+
     if re.search(r"\b4489\b", texto):
         return "HORMIGON"
-    if "C/" in texto and (
-        "HORMIGON" in texto
-        or "ORMIGON" in texto
-        or re.search(r"GR\d{1,3}", texto)
-    ):
+
+    if "HORMIGON" in texto or "ORMIGON" in texto:
         return "HORMIGON"
+
     return None
 
 
@@ -692,27 +982,30 @@ def buscar_productos_en_texto(texto, fuente):
 
 def interpretar_bloque_hormigon(texto, fuente):
     texto_upper = texto.upper()
-    if not re.search(r"\b4489\b", texto_upper) and not (
-        "C/" in texto_upper
-        and (
-            "HORMIGON" in texto_upper
-            or "ORMIGON" in texto_upper
-            or re.search(r"GR\d{1,3}", texto_upper)
-        )
-    ):
+
+    if "HORMIGON" not in texto_upper and "ORMIGON" not in texto_upper:
         return None
 
-    descripcion = extraer_descripcion_hormigon(texto_upper)
-    resultado = re.search(r"C/\d{1,3}", texto_upper)
-    if resultado:
-        cola = texto[resultado.end():]
-    else:
-        resultado_codigo = re.search(r"\b4489\b", texto_upper)
-        cola = texto[resultado_codigo.end():] if resultado_codigo else texto
+    resultado_codigo = re.search(
+        r"\b(\d{3,6})\b\s+(?:(?:H)?ORMIGON)\b",
+        texto_upper,
+    )
 
+    if resultado_codigo:
+        codigo = resultado_codigo.group(1)
+        cola = texto[resultado_codigo.end():]
+    else:
+        resultado_4489 = re.search(r"\b4489\b", texto_upper)
+        if not resultado_4489:
+            return None
+        codigo = "4489"
+        cola = texto[resultado_4489.end():]
+
+    descripcion = extraer_descripcion_hormigon_generica(texto_upper)
     componentes = extraer_componentes_producto(cola)
+
     return {
-        "codigo": "4489",
+        "codigo": codigo,
         "descripcion": descripcion,
         "unidad": "M3",
         "cantidad_ocr": componentes["cantidad_ocr"],
@@ -1004,11 +1297,13 @@ def extraer_descripcion_hormigon(texto):
 def seleccionar_descripcion(codigo, descripciones):
     if codigo == "CAR-INCOMP":
         return "CARGA INCOMPLETA"
+
     completas = [
         descripcion
         for descripcion in descripciones
-        if descripcion and "HORMIGON" in descripcion.upper() and "C/" in descripcion.upper()
+        if descripcion and "HORMIGON" in descripcion.upper()
     ]
+
     return max(completas, key=len) if completas else "HORMIGON"
 
 
