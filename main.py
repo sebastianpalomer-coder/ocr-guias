@@ -17,7 +17,7 @@ from pytesseract import Output
 
 app = FastAPI()
 
-VERSION = "2.7.5-transex-generic-products"
+VERSION = "2.7.6-transex-folio-detail-rescue"
 
 FORMATOS_IMAGEN = {"image/jpeg", "image/jpg", "image/png"}
 FORMATO_PDF = "application/pdf"
@@ -370,43 +370,95 @@ def extraer_documento(texto):
 
 
 def extraer_folio(texto):
-    candidatos = re.findall(r"N\s*[°º]?\s*(\d{6})\b", texto.upper())
+    """
+    Extrae el folio de la guía tolerando variantes OCR habituales:
+      N°730831
+      Nº 730831
+      No 730831
+      No 73 0831
+
+    Se normalizan espacios/puntos internos y se exige exactamente 6 dígitos.
+    """
+    texto_upper = str(texto or "").upper()
+    patrones = [
+        r"\bN(?:O|°|º)?\s*[:\-]?\s*((?:\d[\s\.]*){6})(?!\d)",
+        r"\bNRO\.?\s*[:\-]?\s*((?:\d[\s\.]*){6})(?!\d)",
+    ]
+
+    candidatos = []
+    for patron in patrones:
+        for bruto in re.findall(patron, texto_upper):
+            numero = re.sub(r"\D", "", bruto)
+            if len(numero) == 6:
+                candidatos.append(numero)
+
     if not candidatos:
         return None
+
     frecuencias = {}
     for numero in candidatos:
         frecuencias[numero] = frecuencias.get(numero, 0) + 1
+
     return max(frecuencias, key=frecuencias.get)
 
 
 def extraer_folio_parcial(texto):
-    resultado = re.search(r"\bN\s*[°º]?\s*(\d{5})\b", texto.upper())
-    return resultado.group(1) if resultado else None
+    texto_upper = str(texto or "").upper()
+    resultado = re.search(
+        r"\bN(?:O|°|º)?\s*[:\-]?\s*((?:\d[\s\.]*){5})(?!\d)",
+        texto_upper,
+    )
+    if not resultado:
+        return None
+    numero = re.sub(r"\D", "", resultado.group(1))
+    return numero if len(numero) == 5 else None
 
 
 def extraer_fecha_emision(texto):
-    resultado = re.search(
-        r"FECHA\s+EMISION\s*[:\-]?\s*(\d{2}/\d{2}/\d{4})",
-        texto.upper(),
-    )
-    if resultado:
-        fecha = validar_fecha(resultado.group(1))
-        if fecha:
-            return fecha
+    """
+    Solo acepta una fecha como fecha de emisión cuando existe evidencia de
+    contexto. Evita usar por error FECHA VENCIMIENTO como FECHA EMISION.
+    """
+    texto_original = str(texto or "")
+    texto_upper = texto_original.upper()
 
-    candidatos = re.findall(r"\b\d{2}/\d{2}/\d{4}\b", texto)
-    fechas_objeto = []
-    for candidato in candidatos:
+    patrones_emision = [
+        r"FECHA\s+EMISI[OÓ]N\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{4})",
+        r"FECHA\s+EMIS\.?\s*[:\-]?\s*(\d{1,2}[/-]\d{1,2}[/-]\d{4})",
+    ]
+
+    for patron in patrones_emision:
+        resultado = re.search(patron, texto_upper)
+        if resultado:
+            candidato = resultado.group(1).replace("-", "/")
+            partes = candidato.split("/")
+            if len(partes) == 3:
+                candidato = f"{int(partes[0]):02d}/{int(partes[1]):02d}/{partes[2]}"
+            fecha = validar_fecha(candidato)
+            if fecha:
+                return fecha
+
+    # Fallback con contexto: acepta fechas completas solo si no están asociadas
+    # a vencimiento. Si la única fecha legible es la de vencimiento, devuelve None.
+    candidatos_validos = []
+    for coincidencia in re.finditer(r"\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b", texto_original):
+        bruto = coincidencia.group(0).replace("-", "/")
+        partes = bruto.split("/")
+        if len(partes) != 3:
+            continue
+        candidato = f"{int(partes[0]):02d}/{int(partes[1]):02d}/{partes[2]}"
         fecha = validar_fecha(candidato)
-        if fecha:
-            try:
-                fechas_objeto.append((datetime.strptime(fecha, "%d/%m/%Y"), fecha))
-            except Exception:
-                pass
-    if not fechas_objeto:
-        return None
-    fechas_objeto.sort(key=lambda x: x[0])
-    return fechas_objeto[0][1]
+        if not fecha:
+            continue
+
+        inicio = max(0, coincidencia.start() - 40)
+        fin = min(len(texto_upper), coincidencia.end() + 20)
+        contexto = texto_upper[inicio:fin]
+        if "VENC" in contexto:
+            continue
+        candidatos_validos.append(fecha)
+
+    return candidatos_validos[0] if candidatos_validos else None
 
 
 def validar_fecha(texto):
@@ -655,6 +707,12 @@ def interpretar_productos_transex(texto_completo, tabla_texto, neto_documento=No
         resultado = resolver_producto(codigo, agrupados[codigo])
         if resultado:
             resultados.append(resultado)
+
+    resultados = aplicar_rescate_producto_unico_transex(
+        resultados,
+        texto_completo,
+        tabla_texto,
+    )
 
     return resultados
 
@@ -1074,6 +1132,73 @@ def extraer_montos(texto):
             resultados.append(valor)
     return resultados
 
+
+
+def aplicar_rescate_producto_unico_transex(resultados, texto_completo, tabla_texto):
+    """
+    Rescate conservador para guías con UN SOLO producto de hormigón cuando
+    Tesseract lee repetidamente CANTIDAD y PRECIO pero el TOTAL de línea queda
+    truncado (ej. "512.").
+
+    En ese caso se toma el valor modal de cantidad y precio en los OCR de
+    rescate y se calcula TOTAL = CANTIDAD * PRECIO. La validación financiera
+    definitiva sigue ocurriendo después contra el TED en Fase 4.
+    """
+    if len(resultados) != 1:
+        return resultados
+
+    item = resultados[0]
+    if item.get("codigo") == "CAR-INCOMP" or item.get("parser_ok"):
+        return resultados
+
+    texto = f"{texto_completo or ''}\n{tabla_texto or ''}"
+
+    cantidades = []
+    for bruto in re.findall(r"(?<!\d)(\d{1,3}[,.](?:00|50))(?!\d)", texto):
+        valor = convertir_decimal(bruto)
+        if valor is not None and 0.5 <= valor <= 100 and cantidad_es_multiplo_medio(valor):
+            cantidades.append(valor)
+
+    precios = []
+    for monto in extraer_montos(texto):
+        if 10000 <= monto <= 500000:
+            precios.append(monto)
+
+    cantidad = valor_modal(cantidades)
+    precio = valor_modal(precios)
+
+    if cantidad is None or precio is None:
+        return resultados
+
+    total = round(cantidad * precio)
+
+    item = dict(item)
+    item.update({
+        "cantidad_ocr": cantidad,
+        "cantidad_calculada": cantidad,
+        "cantidad": cantidad,
+        "cantidad_fuente": "OCR_RESCATE_CONSENSO",
+        "cantidad_forzada": False,
+        "cantidad_validada": True,
+        "regla_cantidad": "MULTIPLO_0_50",
+        "precio": precio,
+        "total_ocr": None,
+        "total_calculado": total,
+        "total_coincide": None,
+        "parser_ok": True,
+        "fuente": ((item.get("fuente") or "") + "+RESCATE_CONSENSO").strip("+"),
+    })
+
+    return [item]
+
+
+def valor_modal(valores):
+    if not valores:
+        return None
+    frecuencias = {}
+    for valor in valores:
+        frecuencias[valor] = frecuencias.get(valor, 0) + 1
+    return max(frecuencias, key=frecuencias.get)
 
 def resolver_producto(codigo, opciones):
     cantidades_ocr, todos_montos, fuentes, filas, descripciones, netos_documento = [], [], [], [], [], []
