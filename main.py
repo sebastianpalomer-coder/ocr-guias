@@ -17,7 +17,7 @@ from pytesseract import Output
 
 app = FastAPI()
 
-VERSION = "2.7.6-transex-folio-detail-rescue"
+VERSION = "2.7.7-transex-detail-separator-rescue"
 
 FORMATOS_IMAGEN = {"image/jpeg", "image/jpg", "image/png"}
 FORMATO_PDF = "application/pdf"
@@ -714,8 +714,72 @@ def interpretar_productos_transex(texto_completo, tabla_texto, neto_documento=No
         tabla_texto,
     )
 
+    if not resultados:
+        resultados = rescatar_detalle_transex_separadores(
+            texto_completo, tabla_texto, neto_documento
+        )
+
     return resultados
 
+
+def rescatar_detalle_transex_separadores(texto_completo, tabla_texto, neto_documento):
+    """Rescate de un solo producto, con evidencia local y corroborada."""
+    if not isinstance(neto_documento, (int, float)) or neto_documento <= 0:
+        return []
+    patron = re.compile(
+        r"\b(?P<codigo>\d{3,6})\b[\s|\[\]!:]*"
+        r"(?P<descripcion>HORMIGON\s+[A-Z]{1,5}\d{1,3}[A-Z0-9%\-]*"
+        r"(?:[ \t]+C/[A-Z0-9\-]+)?)", re.IGNORECASE,
+    )
+    carga = re.compile(r"CAR[\s-]*INCOMP|CARGA\s+INCO", re.IGNORECASE)
+    fin = re.compile(r"(?im)^.*(?:SOLICITANTE|SUBTOTAL|DESCUENTO|NETO\s*:|I\.V\.A|IVA\s*\().*$")
+    recortes = [b.strip() for b in re.split(r"(?m)^--- OCR [^\n]+ ---\s*\n", tabla_texto or "") if b.strip()]
+    documento = texto_completo or ""
+    if any(carga.search(b) for b in [documento] + recortes):
+        return []
+    identidades = list(patron.finditer(documento))
+    if len(identidades) != 1:
+        return []
+    identidad = identidades[0]
+    codigo = identidad.group("codigo")
+    descripcion = limpiar_texto(identidad.group("descripcion").upper())
+
+    def evidencias(bloque):
+        candidatos = set()
+        # Rechazar recortes con más de una fila identificada.
+        matches = list(patron.finditer(bloque))
+        if len(matches) != 1:
+            return candidatos
+        for m in matches:
+            if m.group("codigo") != codigo or limpiar_texto(m.group("descripcion").upper()) != descripcion:
+                continue
+            fragmento = bloque[m.end():m.end() + 350]
+            corte = fin.search(fragmento)
+            if corte:
+                fragmento = fragmento[:corte.start()]
+            fragmento = re.sub(r"(?<=\d)[.,]\s+(?=\d{3}\b)", ".", fragmento)
+            montos = extraer_montos(fragmento)
+            for i, precio in enumerate(montos):
+                if not 10000 <= precio <= 500000 or neto_documento not in montos[i+1:]:
+                    continue
+                cantidad = normalizar_medio_m3(neto_documento / precio)
+                if cantidad is not None and 0.5 <= cantidad <= 100 and round(cantidad * precio) == neto_documento:
+                    candidatos.add((precio, cantidad))
+        return candidatos
+
+    soluciones = evidencias(documento) & set().union(*(evidencias(b) for b in recortes))
+    if len(soluciones) != 1:
+        return []
+    precio, cantidad = soluciones.pop()
+    return [{
+        "codigo": codigo, "descripcion": descripcion, "unidad": "M3",
+        "cantidad_ocr": None, "cantidad_calculada": cantidad, "cantidad": cantidad,
+        "cantidad_fuente": "CALCULADA_PRECIO_TOTAL", "cantidad_forzada": True,
+        "cantidad_validada": True, "regla_cantidad": "MULTIPLO_0_50",
+        "precio": precio, "total_ocr": neto_documento, "total_calculado": neto_documento,
+        "total_coincide": True, "parser_ok": True,
+        "fuente": "TEXTO_OCR+TABLA_OCR+RESCATE_SEPARADORES",
+    }]
 
 
 def buscar_productos_secuenciales_transex(texto, fuente):
@@ -1940,3 +2004,4 @@ def extraer_detalle_factura(texto):
         )
 
     return detalle
+
